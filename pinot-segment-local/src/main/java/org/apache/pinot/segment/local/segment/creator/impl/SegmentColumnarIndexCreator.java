@@ -1,0 +1,364 @@
+/**
+ * Licensed to the Apache Software Foundation (ASF) under one
+ * or more contributor license agreements.  See the NOTICE file
+ * distributed with this work for additional information
+ * regarding copyright ownership.  The ASF licenses this file
+ * to you under the Apache License, Version 2.0 (the
+ * "License"); you may not use this file except in compliance
+ * with the License.  You may obtain a copy of the License at
+ *
+ *   http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing,
+ * software distributed under the License is distributed on an
+ * "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
+ * KIND, either express or implied.  See the License for the
+ * specific language governing permissions and limitations
+ * under the License.
+ */
+package org.apache.pinot.segment.local.segment.creator.impl;
+
+import com.fasterxml.jackson.core.JsonParseException;
+import java.io.IOException;
+import java.util.List;
+import java.util.Map;
+import javax.annotation.Nullable;
+import org.apache.pinot.segment.local.segment.creator.impl.nullvalue.NullValueVectorCreator;
+import org.apache.pinot.segment.local.segment.readers.PinotSegmentColumnReader;
+import org.apache.pinot.segment.spi.IndexSegment;
+import org.apache.pinot.segment.spi.datasource.DataSource;
+import org.apache.pinot.segment.spi.datasource.OpenStructDataSource;
+import org.apache.pinot.segment.spi.index.IndexCreator;
+import org.apache.pinot.spi.data.FieldSpec;
+import org.apache.pinot.spi.data.readers.ColumnReader;
+import org.apache.pinot.spi.data.readers.GenericRow;
+import org.apache.pinot.spi.utils.PinotDataType;
+import org.roaringbitmap.RoaringBitmap;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
+
+
+/// Segment creator which writes data in a columnar form.
+// TODO: check resource leaks
+public class SegmentColumnarIndexCreator extends BaseSegmentCreator {
+  private static final Logger LOGGER = LoggerFactory.getLogger(SegmentColumnarIndexCreator.class);
+
+  private int _nextDocId;
+
+  // Both columnar traversals count each column once, when writing its first document range.
+  private int _columnMajorTypedFastPathColumns;
+  private int _columnMajorObjectPathColumns;
+
+  @Override
+  public void indexRow(GenericRow row)
+      throws IOException {
+    for (Map.Entry<String, ColumnIndexCreators> byColEntry : _colIndexes.entrySet()) {
+      String columnName = byColEntry.getKey();
+      ColumnIndexCreators colIndexes = byColEntry.getValue();
+
+      Object columnValueToIndex = row.getValue(columnName);
+      if (columnValueToIndex == null) {
+        throw new RuntimeException("Null value for column:" + columnName);
+      }
+
+      List<IndexCreator> creatorsByIndex = colIndexes.getIndexCreators();
+
+      FieldSpec fieldSpec = _schema.getFieldSpecFor(columnName);
+      SegmentDictionaryCreator dictionaryCreator = colIndexes.getDictionaryCreator();
+      try {
+        if (fieldSpec.isSingleValueField()) {
+          indexSingleValueRow(dictionaryCreator, columnValueToIndex, creatorsByIndex);
+        } else {
+          indexMultiValueRow(dictionaryCreator, (Object[]) columnValueToIndex, creatorsByIndex);
+        }
+      } catch (JsonParseException jpe) {
+        throw new ColumnJsonParserException(columnName, jpe);
+      }
+
+      // If row has null value for given column name, add to null value vector
+      if (colIndexes.getNullValueVectorCreator() != null) {
+        if (row.isNullValue(columnName)) {
+          colIndexes.getNullValueVectorCreator().setNull(_nextDocId);
+        }
+      }
+    }
+
+    _nextDocId++;
+  }
+
+  /// Indexes a column from the given segment.
+  ///
+  /// @param columnName The name of the column to index
+  /// @param sortedDocIds If not null, provides the sorted order of documents for processing
+  /// @param segment The segment containing the column data
+  /// @param validDocIds If not null, only processes documents that are marked as valid in this bitmap.
+  ///                    When null, all documents in the segment are processed. This is used for
+  ///                    commit-time compaction to skip invalid/deleted documents during indexing.
+  @Override
+  public void indexColumn(String columnName, @Nullable int[] sortedDocIds, IndexSegment segment,
+      @Nullable RoaringBitmap validDocIds)
+      throws IOException {
+    int numDocs = segment.getSegmentMetadata().getTotalDocs();
+    if (numDocs == 0) {
+      return;
+    }
+
+    FieldSpec fieldSpec = _schema.getFieldSpecFor(columnName);
+
+    // OPEN_STRUCT parent columns have no forward index — their per-doc value is reconstructed as a
+    // map from the per-key child columns via OpenStructDataSource.getMapValue(). Feed that map to
+    // the OpenStructColumnSplitter so it can classify keys and write the child column indexes.
+    if (fieldSpec.getDataType() == FieldSpec.DataType.OPEN_STRUCT) {
+      DataSource dataSource = segment.getDataSourceNullable(columnName);
+      if (dataSource instanceof OpenStructDataSource) {
+        indexOpenStructColumn(columnName, (OpenStructDataSource) dataSource, numDocs, sortedDocIds, validDocIds);
+      }
+      return;
+    }
+
+    try (PinotSegmentColumnReader colReader = new PinotSegmentColumnReader(segment, columnName)) {
+      ColumnIndexCreators colIndexes = _colIndexes.get(columnName);
+      if (sortedDocIds != null) {
+        int onDiskDocId = 0;
+        for (int docId : sortedDocIds) {
+          if (validDocIds == null || validDocIds.contains(docId)) {
+            indexColumnValue(colReader, columnName, fieldSpec, colIndexes, docId, onDiskDocId);
+            onDiskDocId++;
+          }
+        }
+      } else {
+        int onDiskDocId = 0;
+        for (int docId = 0; docId < numDocs; docId++) {
+          if (validDocIds == null || validDocIds.contains(docId)) {
+            indexColumnValue(colReader, columnName, fieldSpec, colIndexes, docId, onDiskDocId);
+            onDiskDocId++;
+          }
+        }
+      }
+    }
+  }
+
+  private void indexOpenStructColumn(String columnName, OpenStructDataSource dataSource, int numDocs,
+      @Nullable int[] sortedDocIds, @Nullable RoaringBitmap validDocIds)
+      throws IOException {
+    List<IndexCreator> creators = _colIndexes.get(columnName).getIndexCreators();
+    try (OpenStructDataSource.MapValueReader mapValueReader = dataSource.openMapValueReader()) {
+      if (sortedDocIds != null) {
+        for (int docId : sortedDocIds) {
+          if (validDocIds == null || validDocIds.contains(docId)) {
+            indexOpenStructDoc(mapValueReader, docId, creators);
+          }
+        }
+      } else {
+        for (int docId = 0; docId < numDocs; docId++) {
+          if (validDocIds == null || validDocIds.contains(docId)) {
+            indexOpenStructDoc(mapValueReader, docId, creators);
+          }
+        }
+      }
+    }
+  }
+
+  private static void indexOpenStructDoc(OpenStructDataSource.MapValueReader mapValueReader, int docId,
+      List<IndexCreator> creators)
+      throws IOException {
+    Map<String, Object> value = mapValueReader.getMapValue(docId);
+    Object toIndex = value != null ? value : Map.of();
+    for (IndexCreator creator : creators) {
+      creator.add(toIndex, -1);
+    }
+  }
+
+  /// Indexes a column from a [ColumnReader] (column-major approach), reading its values by ascending document id.
+  ///
+  /// @param columnName Name of the column to index
+  /// @param columnReader ColumnReader for the column data
+  /// @throws IOException if indexing fails
+  @Override
+  public void indexColumn(String columnName, ColumnReader columnReader)
+      throws IOException {
+    // The statistics pass already traversed this reader; reset it to document 0 for this index-writing pass.
+    columnReader.rewind();
+    indexColumnBatch(columnName, columnReader, 0);
+  }
+
+  /// Append this batch in local row order. Index creators append at their existing positions; the
+  /// null vector takes an explicit global document ID instead.
+  void indexColumnBatch(String columnName, ColumnReader columnReader, int startDocId)
+      throws IOException {
+    List<IndexCreator> creatorsByIndex = _colIndexes.get(columnName).getIndexCreators();
+    NullValueVectorCreator nullVec = _colIndexes.get(columnName).getNullValueVectorCreator();
+    FieldSpec fieldSpec = _schema.getFieldSpecFor(columnName);
+    SegmentDictionaryCreator dictionaryCreator = _colIndexes.get(columnName).getDictionaryCreator();
+
+    int numDocs = columnReader.getTotalDocs();
+
+    // Typed fast path: for a single-value INT/LONG/FLOAT/DOUBLE column the reader can serve a primitive
+    // directly (ColumnReader.getValueType()), the dictionary offers indexOfSV(primitive), and every index
+    // creator offers addInt/addLong/... (ForwardIndexCreator, CombinedInvertedIndexCreator and
+    // DictionaryBasedInvertedIndexCreator de-box; any other creator falls back to the boxing default).
+    // Driving the column through those eliminates the per-value Integer/Long/Float/Double box that
+    // getValue(docId) -> indexOfSV(Object) -> add(Object, ...) incurs. Every other column (multi-value,
+    // BIG_DECIMAL/STRING/BYTES, BOOLEAN/TIMESTAMP, or a column whose values the reader transforms) goes through the
+    // Object path below.
+    PinotDataType valueType = columnReader.getValueType();
+    if (valueType != null
+        && indexSingleValuePrimitive(valueType, columnReader, dictionaryCreator, creatorsByIndex, nullVec, numDocs,
+            startDocId)) {
+      if (startDocId == 0) {
+        _columnMajorTypedFastPathColumns++;
+      }
+      return;
+    }
+    if (startDocId == 0) {
+      _columnMajorObjectPathColumns++;
+    }
+
+    boolean singleValue = fieldSpec.isSingleValueField();
+    for (int docId = 0; docId < numDocs; docId++) {
+      if (nullVec != null && columnReader.isNull(docId)) {
+        nullVec.setNull(startDocId + docId);
+      }
+      Object value = columnReader.getValue(docId);
+      try {
+        if (singleValue) {
+          indexSingleValueRow(dictionaryCreator, value, creatorsByIndex);
+        } else {
+          indexMultiValueRow(dictionaryCreator, (Object[]) value, creatorsByIndex);
+        }
+      } catch (JsonParseException jpe) {
+        throw new ColumnJsonParserException(columnName, jpe);
+      }
+    }
+  }
+
+  /// Typed, allocation-free index write for a single-value column whose reader serves the given value type through its
+  /// typed accessor: drives each value through `ColumnReader.getInt(docId)` /... -> `indexOfSV(primitive)` ->
+  /// `IndexCreator.addInt(primitive, dictId)`, avoiding the box that `getValue(docId) -> indexOfSV(Object) ->
+  /// add(Object, ...)` incurs. Returns `false`, without reading any value, when the type is not INT / LONG / FLOAT /
+  /// DOUBLE. Null documents (rare) go through [#indexNullRow].
+  private boolean indexSingleValuePrimitive(PinotDataType valueType, ColumnReader columnReader,
+      SegmentDictionaryCreator dictionaryCreator, List<IndexCreator> creatorsByIndex, NullValueVectorCreator nullVec,
+      int numDocs, int startDocId)
+      throws IOException {
+    switch (valueType) {
+      case INT:
+        for (int docId = 0; docId < numDocs; docId++) {
+          if (columnReader.isNull(docId)) {
+            indexNullRow(columnReader, docId, dictionaryCreator, creatorsByIndex, nullVec, startDocId);
+          } else {
+            int value = columnReader.getInt(docId);
+            int dictId = dictionaryCreator != null ? dictionaryCreator.indexOfSV(value) : -1;
+            for (IndexCreator creator : creatorsByIndex) {
+              creator.addInt(value, dictId);
+            }
+          }
+        }
+        return true;
+      case LONG:
+        for (int docId = 0; docId < numDocs; docId++) {
+          if (columnReader.isNull(docId)) {
+            indexNullRow(columnReader, docId, dictionaryCreator, creatorsByIndex, nullVec, startDocId);
+          } else {
+            long value = columnReader.getLong(docId);
+            int dictId = dictionaryCreator != null ? dictionaryCreator.indexOfSV(value) : -1;
+            for (IndexCreator creator : creatorsByIndex) {
+              creator.addLong(value, dictId);
+            }
+          }
+        }
+        return true;
+      case FLOAT:
+        for (int docId = 0; docId < numDocs; docId++) {
+          if (columnReader.isNull(docId)) {
+            indexNullRow(columnReader, docId, dictionaryCreator, creatorsByIndex, nullVec, startDocId);
+          } else {
+            float value = columnReader.getFloat(docId);
+            int dictId = dictionaryCreator != null ? dictionaryCreator.indexOfSV(value) : -1;
+            for (IndexCreator creator : creatorsByIndex) {
+              creator.addFloat(value, dictId);
+            }
+          }
+        }
+        return true;
+      case DOUBLE:
+        for (int docId = 0; docId < numDocs; docId++) {
+          if (columnReader.isNull(docId)) {
+            indexNullRow(columnReader, docId, dictionaryCreator, creatorsByIndex, nullVec, startDocId);
+          } else {
+            double value = columnReader.getDouble(docId);
+            int dictId = dictionaryCreator != null ? dictionaryCreator.indexOfSV(value) : -1;
+            for (IndexCreator creator : creatorsByIndex) {
+              creator.addDouble(value, dictId);
+            }
+          }
+        }
+        return true;
+      default:
+        return false;
+    }
+  }
+
+  /// Indexes a null document of a single-value column on the typed fast path: marks it in the null value vector and
+  /// indexes the value [ColumnReader#getValue(int)] serves for it.
+  private void indexNullRow(ColumnReader columnReader, int docId, SegmentDictionaryCreator dictionaryCreator,
+      List<IndexCreator> creatorsByIndex, NullValueVectorCreator nullVec, int startDocId)
+      throws IOException {
+    if (nullVec != null) {
+      nullVec.setNull(startDocId + docId);
+    }
+    indexSingleValueRow(dictionaryCreator, columnReader.getValue(docId), creatorsByIndex);
+  }
+
+  /// Emit a single INFO line, once per column-major build after all columns are indexed, reporting how many
+  /// single-value primitive columns took the typed allocation-free fast path versus the Object path (multi-value,
+  /// non-primitive single-value, or a fast-path primitive whose source type did not match the schema).
+  void logColumnMajorBuildPathSummary() {
+    LOGGER.info("Column-major build path for segment {}: {} column(s) via typed single-value primitive fast path, "
+            + "{} column(s) via Object path",
+        getSegmentName(), _columnMajorTypedFastPathColumns, _columnMajorObjectPathColumns);
+  }
+
+  private void indexColumnValue(PinotSegmentColumnReader colReader,
+      String columnName, FieldSpec fieldSpec,
+      ColumnIndexCreators colIndexes, int sourceDocId, int onDiskDocPos)
+      throws IOException {
+    List<IndexCreator> creatorsByIndex = colIndexes.getIndexCreators();
+    NullValueVectorCreator nullVec = colIndexes.getNullValueVectorCreator();
+    SegmentDictionaryCreator dictionaryCreator = colIndexes.getDictionaryCreator();
+    Object columnValueToIndex = colReader.getValue(sourceDocId);
+    if (columnValueToIndex == null) {
+      throw new RuntimeException("Null value for column:" + columnName);
+    }
+
+    if (fieldSpec.isSingleValueField()) {
+      indexSingleValueRow(dictionaryCreator, columnValueToIndex, creatorsByIndex);
+    } else {
+      indexMultiValueRow(dictionaryCreator, (Object[]) columnValueToIndex, creatorsByIndex);
+    }
+
+    if (nullVec != null) {
+      if (colReader.isNull(sourceDocId)) {
+        nullVec.setNull(onDiskDocPos);
+      }
+    }
+  }
+
+  private void indexSingleValueRow(SegmentDictionaryCreator dictionaryCreator, Object value,
+      List<IndexCreator> creatorsByIndex)
+      throws IOException {
+    int dictId = dictionaryCreator != null ? dictionaryCreator.indexOfSV(value) : -1;
+    for (IndexCreator creator : creatorsByIndex) {
+      creator.add(value, dictId);
+    }
+  }
+
+  private void indexMultiValueRow(SegmentDictionaryCreator dictionaryCreator, Object[] values,
+      List<IndexCreator> creatorsByIndex)
+      throws IOException {
+    int[] dictId = dictionaryCreator != null ? dictionaryCreator.indexOfMV(values) : null;
+    for (IndexCreator creator : creatorsByIndex) {
+      creator.add(values, dictId);
+    }
+  }
+}

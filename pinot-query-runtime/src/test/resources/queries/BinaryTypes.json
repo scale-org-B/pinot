@@ -1,0 +1,49 @@
+{
+  "bytea": {
+    "tables": {
+      "bytea": {
+        "schema": [
+          {"name": "data", "type": "BYTES"}
+        ],
+        "inputs": [
+          ["DEADBEEF"]
+        ]
+      }
+    },
+    "queries": [
+      {
+        "psql": "8.4.1",
+        "description": "should select binary data",
+        "sql": "SELECT * FROM {bytea}"
+      },
+      {
+        "psql": "8.4.1",
+        "description": "PostgreSQL bytea hex constants",
+        "sql": "SELECT '\\xDEADBEEF'::bytea, data FROM {bytea}",
+        "h2Sql": "SELECT X'DEADBEEF', data FROM {bytea}"
+      },
+      {
+        "psql": "8.4.1",
+        "description": "PostgreSQL bytea hex constant as a comparison operand",
+        "sql": "SELECT data FROM {bytea} WHERE data = '\\xDEADBEEF'::bytea",
+        "h2Sql": "SELECT data FROM {bytea} WHERE data = X'DEADBEEF'"
+      },
+      {
+        "psql": "8.4.1",
+        "description": "PostgreSQL bytea hex constant in a compound predicate",
+        "sql": "SELECT data FROM {bytea} WHERE data <> '\\x00'::bytea AND data = CAST('\\xDEADBEEF' AS BYTEA)",
+        "h2Sql": "SELECT data FROM {bytea} WHERE data <> X'00' AND data = X'DEADBEEF'"
+      },
+      {
+        "psql": "8.4.2",
+        "ignored": true,
+        "comments": [
+          "PostgreSQL's legacy octal bytea escape syntax remains unsupported",
+          "only PostgreSQL hex-format bytea literals are normalized to Pinot bytes"
+        ],
+        "description": "bytea escape constants",
+        "sql": "SELECT CAST('\\046' AS BINARY), data from {bytea}"
+      }
+    ]
+  }
+}
